@@ -1,7 +1,9 @@
 import math
 import random
+from array import array
 import pygame
 
+pygame.mixer.pre_init(22050, -16, 1, 512)  # small sound buffer, so sounds play right away
 pygame.init()
 
 # ---------- Settings (try changing these!) ----------
@@ -32,6 +34,21 @@ ZONE_WAIT_SECONDS = 8            # time before the storm moves in
 ZONE_SHRINK_SECONDS = 6          # time it takes to shrink to the next size
 STORM_DAMAGE = 12                # health lost per second while outside the safe zone
 
+PICKUPS_AT_START = 5             # pickups lying on the field when the round starts
+PICKUP_SPAWN_SECONDS = 8         # a new pickup appears this often
+MAX_PICKUPS = 8                  # never more than this many on the field at once
+HEALTH_PACK_HEAL = 30            # health you get from a health pack
+WALL_CRATE_WALLS = 3             # walls you get from a wall crate
+PICKUP_SIZE = 18                 # how big a pickup is, in pixels
+BOT_HEAL_AT = 60                 # bots go looking for health packs below this health
+
+SOUND_ON = True                  # set to False for a quiet game
+SHAKE_FRAMES = 10                # how long the screen shakes when you get hit
+SHAKE_STRENGTH = 5               # how far it shakes, in pixels
+FLASH_FRAMES = 6                 # how long a fighter flashes white when hit
+KILL_FEED_SECONDS = 4            # how long a kill feed message stays on screen
+YOU_MARKER_SECONDS = 3           # at the start, an arrow points at you for this long
+
 # Colors (red, green, blue)
 WHITE = (255, 255, 255)
 BLACK = (0, 0, 0)
@@ -45,6 +62,7 @@ GRASS_DARK = (64, 122, 54)
 STORM_COLOR = (150, 50, 230, 140)   # purple, partly see-through
 PLAYER_COLOR = (59, 130, 246)
 BOT_COLORS = [(245, 158, 11), (239, 68, 68), (168, 85, 247), (236, 72, 153), (20, 184, 166)]
+BOT_NAMES = ["Orange", "Red", "Purple", "Pink", "Teal"]   # shown in the kill feed
 BULLET_COLOR = (255, 240, 120)
 WOOD = (181, 130, 74)
 WOOD_DARK = (110, 72, 36)
@@ -53,6 +71,14 @@ ARENA = pygame.Rect(0, TOP_BAR, WIDTH, HEIGHT - TOP_BAR)   # where the game happ
 
 # All the walls in the current round. Each wall is {"rect": ..., "health": ...}
 walls = []
+# All the pickups lying on the field. Each pickup is {"kind": "health" or "walls", "x": ..., "y": ...}
+pickups = []
+# Little sparks flying out when a bullet hits something. Each is {"x", "y", "dx", "dy", "life", "color"}
+particles = []
+# Messages like "Orange eliminated Pink". Each is {"text": ..., "timer": ..., "you": True/False}
+kill_feed = []
+# Screen shake: how many frames it still has to shake
+effects = {"shake": 0}
 
 window = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Storm Survivors")
@@ -61,6 +87,86 @@ clock = pygame.time.Clock()
 big_font = pygame.font.SysFont(None, 72)
 font = pygame.font.SysFont(None, 32)
 small_font = pygame.font.SysFont(None, 24)
+
+
+# ---------- Sound effects ----------
+# The sounds are made by the program itself (simple beeps and noise), so no sound files are needed.
+
+def make_sound(start_pitch, end_pitch, milliseconds, volume, noise=False):
+    """A beep that slides from start_pitch to end_pitch and fades out. noise=True makes a 'kshh' sound."""
+    mixer = pygame.mixer.get_init()
+    if not mixer or mixer[1] != -16:
+        return None  # no sound card, or a format we don't handle: play without sound
+    rate, _, channels = mixer
+    count = int(rate * milliseconds / 1000)
+    samples = array("h")
+    phase = 0.0
+    for i in range(count):
+        t = i / count  # goes from 0 to 1 during the sound
+        phase += (start_pitch + (end_pitch - start_pitch) * t) / rate
+        wave = random.uniform(-1, 1) if noise else (1 if phase % 1 < 0.5 else -1)
+        value = int(wave * volume * (1 - t) * 32767)
+        samples.extend([value] * channels)
+    return pygame.mixer.Sound(buffer=samples.tobytes())
+
+
+sounds = {}
+try:
+    sounds = {
+        "shoot": make_sound(900, 300, 70, 0.25),
+        "bot_shoot": make_sound(700, 250, 60, 0.08),
+        "hit": make_sound(0, 0, 80, 0.3, noise=True),
+        "wall": make_sound(0, 0, 60, 0.15, noise=True),
+        "eliminated": make_sound(500, 80, 400, 0.3),
+        "pickup": make_sound(500, 1200, 150, 0.25),
+    }
+except pygame.error:
+    pass  # sound didn't work on this computer: play without it
+
+
+def play_sound(name):
+    if SOUND_ON and sounds.get(name) is not None:
+        sounds[name].play()
+
+
+# ---------- Effects: particles and kill feed ----------
+
+def make_sparks(x, y, color, count=6):
+    for _ in range(count):
+        angle = random.uniform(0, 2 * math.pi)
+        speed = random.uniform(1, 3.5)
+        particles.append({"x": x, "y": y, "dx": math.cos(angle) * speed, "dy": math.sin(angle) * speed,
+                          "life": random.randint(12, 22), "color": color})
+
+
+def update_particles():
+    for s in particles[:]:
+        s["x"] += s["dx"]
+        s["y"] += s["dy"]
+        s["dx"] *= 0.9  # slow down
+        s["dy"] *= 0.9
+        s["life"] -= 1
+        if s["life"] <= 0:
+            particles.remove(s)
+
+
+def add_to_kill_feed(text, about_you):
+    kill_feed.append({"text": text, "timer": KILL_FEED_SECONDS * FPS, "you": about_you})
+    del kill_feed[:-4]  # keep only the 4 newest messages
+
+
+def draw_kill_feed():
+    y = TOP_BAR + 8
+    for msg in kill_feed:
+        msg["timer"] -= 1
+        surface = small_font.render(msg["text"], True, YELLOW if msg["you"] else WHITE)
+        box = surface.get_rect(topright=(WIDTH - 10, y)).inflate(12, 6)
+        back = pygame.Surface(box.size, pygame.SRCALPHA)
+        back.fill((0, 0, 0, 140))
+        window.blit(back, box)
+        window.blit(surface, surface.get_rect(center=box.center))
+        y += box.height + 4
+    kill_feed[:] = [msg for msg in kill_feed if msg["timer"] > 0]
 
 
 # ---------- Drawing helpers ----------
@@ -99,12 +205,35 @@ def draw_fighter(f):
     gx = x + math.cos(f["angle"]) * (FIGHTER_RADIUS + 8)
     gy = y + math.sin(f["angle"]) * (FIGHTER_RADIUS + 8)
     pygame.draw.line(window, (40, 40, 50), (x, y), (gx, gy), 6)
-    # the body
-    pygame.draw.circle(window, f["color"], (x, y), FIGHTER_RADIUS)
+    # the body (white for a moment after being hit)
+    pygame.draw.circle(window, WHITE if f["flash"] > 0 else f["color"], (x, y), FIGHTER_RADIUS)
     pygame.draw.circle(window, (30, 30, 40), (x, y), FIGHTER_RADIUS, 2)
     if f["player"]:
         pygame.draw.circle(window, WHITE, (x, y), FIGHTER_RADIUS + 3, 2)  # white ring = you
     draw_health_bar(x - 16, y - FIGHTER_RADIUS - 12, 32, f["health"])
+
+
+def draw_you_marker(p, frame):
+    """At the start of a round: a bouncing "YOU" arrow and a pulsing ring, so you can find yourself."""
+    x, y = int(p["x"]), int(p["y"])
+    pulse = math.sin(frame * 0.25)                   # goes up and down between -1 and 1
+    pygame.draw.circle(window, YELLOW, (x, y), int(FIGHTER_RADIUS + 9 + pulse * 3), 3)
+    tip_y = y - FIGHTER_RADIUS - 22 + int(pulse * 3)  # the arrow tip, just above the health bar
+    if tip_y < ARENA.top + 40:                       # too close to the top: put it below you instead
+        tip_y = y + FIGHTER_RADIUS + 14 - int(pulse * 4)
+        arrow = [(x, tip_y), (x - 9, tip_y + 12), (x + 9, tip_y + 12)]
+        label_y = tip_y + 24
+    else:
+        arrow = [(x, tip_y), (x - 9, tip_y - 12), (x + 9, tip_y - 12)]
+        label_y = tip_y - 24
+    pygame.draw.polygon(window, YELLOW, arrow)
+    pygame.draw.polygon(window, BLACK, arrow, 2)
+    label = font.render("YOU", True, YELLOW)
+    outline = font.render("YOU", True, BLACK)
+    rect = label.get_rect(center=(x, label_y))
+    for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2)):  # black edge so it shows up on any color
+        window.blit(outline, rect.move(ox, oy))
+    window.blit(label, rect)
 
 
 def draw_wall(w):
@@ -124,6 +253,22 @@ def draw_wall(w):
     if damage > 0.6:
         pygame.draw.line(window, (60, 35, 15), r.center, r.bottomright, 2)
         pygame.draw.line(window, (60, 35, 15), r.midbottom, r.midright, 2)
+
+
+def draw_pickup(item):
+    """A health pack (white box with a red cross) or a wall crate (wooden box)."""
+    r = pygame.Rect(0, 0, PICKUP_SIZE, PICKUP_SIZE)
+    r.center = (int(item["x"]), int(item["y"]))
+    if item["kind"] == "health":
+        pygame.draw.rect(window, WHITE, r, border_radius=3)
+        pygame.draw.rect(window, (30, 30, 40), r, 2, border_radius=3)
+        pygame.draw.rect(window, RED, (r.centerx - 2, r.top + 4, 4, r.height - 8))
+        pygame.draw.rect(window, RED, (r.left + 4, r.centery - 2, r.width - 8, 4))
+    else:
+        pygame.draw.rect(window, WOOD, r)
+        pygame.draw.rect(window, WOOD_DARK, r, 2)
+        pygame.draw.line(window, WOOD_DARK, r.topleft, r.bottomright, 2)
+        pygame.draw.line(window, WOOD_DARK, r.topright, r.bottomleft, 2)
 
 
 def draw_storm(zone):
@@ -217,10 +362,51 @@ def in_safe_zone(f, zone):
     return math.hypot(f["x"] - zone["x"], f["y"] - zone["y"]) <= zone["r"]
 
 
+# ---------- Pickups ----------
+
+def spawn_pickup(zone):
+    """Drop a new pickup at a random free spot inside the safe zone."""
+    kind = random.choice(["health", "health", "walls"])  # health packs are more common
+    for _ in range(50):
+        angle = random.uniform(0, 2 * math.pi)
+        dist = random.uniform(0, zone["r"] * 0.85)
+        x, y = zone["x"] + math.cos(angle) * dist, zone["y"] + math.sin(angle) * dist
+        rect = pygame.Rect(0, 0, PICKUP_SIZE, PICKUP_SIZE)
+        rect.center = (int(x), int(y))
+        if ARENA.inflate(-40, -40).contains(rect) and not any(rect.colliderect(w["rect"]) for w in walls):
+            pickups.append({"kind": kind, "x": x, "y": y})
+            return
+
+
+def collect_pickups(f):
+    """Pick up anything the fighter is standing on."""
+    for item in pickups[:]:
+        if math.hypot(item["x"] - f["x"], item["y"] - f["y"]) > FIGHTER_RADIUS + PICKUP_SIZE / 2:
+            continue
+        if item["kind"] == "health" and f["health"] < MAX_HEALTH:
+            f["health"] = min(MAX_HEALTH, f["health"] + HEALTH_PACK_HEAL)
+            pickups.remove(item)
+            if f["player"]:
+                play_sound("pickup")
+        elif item["kind"] == "walls" and f["player"]:  # bots don't build walls, so they leave crates alone
+            f["walls"] += WALL_CRATE_WALLS
+            pickups.remove(item)
+            play_sound("pickup")
+
+
+def nearest_health_pack(f, zone):
+    """The closest health pack inside the safe zone, or None."""
+    packs = [item for item in pickups if item["kind"] == "health"
+             and math.hypot(item["x"] - zone["x"], item["y"] - zone["y"]) < zone["r"] - 20]
+    if not packs:
+        return None
+    return min(packs, key=lambda item: math.hypot(item["x"] - f["x"], item["y"] - f["y"]))
+
+
 # ---------- Fighters (you and the bots) ----------
 
-def make_fighter(x, y, color, is_player):
-    return {"x": x, "y": y, "health": MAX_HEALTH, "color": color, "player": is_player,
+def make_fighter(x, y, color, name, is_player):
+    return {"x": x, "y": y, "health": MAX_HEALTH, "color": color, "name": name, "player": is_player, "flash": 0,
             "angle": 0.0, "cooldown": 0, "goal": None, "strafe": 1, "eliminations": 0,
             "target": None, "walls": WALLS_PER_ROUND, "detour": 0, "detour_dir": (0, 0)}
 
@@ -229,13 +415,15 @@ def spawn_fighters():
     """You plus the bots, placed at random spots not too close to each other."""
     fighters = []
     colors = [PLAYER_COLOR] + BOT_COLORS
+    names = ["You"] + BOT_NAMES
     for i in range(NUM_BOTS + 1):
         for _ in range(200):
             x = random.randint(ARENA.left + 60, ARENA.right - 60)
             y = random.randint(ARENA.top + 60, ARENA.bottom - 60)
             if all(math.hypot(x - f["x"], y - f["y"]) > 160 for f in fighters):
                 break
-        fighters.append(make_fighter(x, y, colors[i % len(colors)], is_player=(i == 0)))
+        name = names[i] if i < len(names) else f"Bot {i}"
+        fighters.append(make_fighter(x, y, colors[i % len(colors)], name, is_player=(i == 0)))
     return fighters
 
 
@@ -359,6 +547,7 @@ def update_player(p, fighters, bullets):
     if keys[pygame.K_SPACE] and p["cooldown"] <= 0:
         shoot(p, p["angle"], bullets)
         p["cooldown"] = PLAYER_SHOOT_DELAY
+        play_sound("shoot")
 
 
 def update_bot(bot, fighters, zone, bullets):
@@ -387,6 +576,11 @@ def update_bot(bot, fighters, zone, bullets):
             side_y = (target["x"] - bot["x"]) / target_dist * bot["strafe"]
             if not move_by(bot, side_x * BOT_SPEED * 0.8, side_y * BOT_SPEED * 0.8):
                 bot["strafe"] *= -1  # bumped into a wall: go the other way
+    elif bot["health"] < BOT_HEAL_AT and nearest_health_pack(bot, zone) is not None:
+        # Hurt and nobody around: go get a health pack
+        pack = nearest_health_pack(bot, zone)
+        move_toward(bot, pack["x"], pack["y"], BOT_SPEED)
+        bot["angle"] = math.atan2(pack["y"] - bot["y"], pack["x"] - bot["x"])
     else:
         # Nobody around: wander to a random spot inside the safe zone
         goal = bot["goal"]
@@ -404,6 +598,7 @@ def update_bot(bot, fighters, zone, bullets):
         if bot["cooldown"] <= 0:
             shoot(bot, bot["angle"] + random.uniform(-BOT_AIM_WOBBLE, BOT_AIM_WOBBLE), bullets)
             bot["cooldown"] = random.randint(*BOT_SHOOT_DELAY)
+            play_sound("bot_shoot")
 
 
 def update_bullets(bullets, fighters):
@@ -419,6 +614,8 @@ def update_bullets(bullets, fighters):
                 hit_wall = w
                 break
         if hit_wall is not None:
+            make_sparks(b["x"], b["y"], WOOD, 4)
+            play_sound("wall")
             hit_wall["health"] -= BULLET_DAMAGE
             if hit_wall["health"] <= 0:
                 walls.remove(hit_wall)
@@ -428,10 +625,29 @@ def update_bullets(bullets, fighters):
             if f is not b["owner"] and f["health"] > 0 \
                     and math.hypot(f["x"] - b["x"], f["y"] - b["y"]) < FIGHTER_RADIUS:
                 f["health"] -= BULLET_DAMAGE
+                f["flash"] = FLASH_FRAMES
+                make_sparks(b["x"], b["y"], f["color"])
+                play_sound("hit")
+                if f["player"]:
+                    effects["shake"] = SHAKE_FRAMES
                 if f["health"] <= 0:
                     b["owner"]["eliminations"] += 1
+                    eliminated(f, f"{b['owner']['name']} eliminated {victim_name(f)}",
+                               f["player"] or b["owner"]["player"])
                 bullets.remove(b)
                 break
+
+
+def victim_name(f):
+    """'you' instead of 'You' at the end of a message, like "Orange eliminated you"."""
+    return "you" if f["player"] else f["name"]
+
+
+def eliminated(f, message, about_you):
+    """Someone just ran out of health: a big burst of sparks, a sound, and a kill feed message."""
+    make_sparks(f["x"], f["y"], f["color"], 20)
+    play_sound("eliminated")
+    add_to_kill_feed(message, about_you)
 
 
 # ---------- Screens ----------
@@ -460,8 +676,10 @@ def start_screen():
     draw_text("Shoot: SPACE (you aim at the nearest enemy)", font, WHITE, 245)
     draw_text(f"Build a wall: E  ({WALLS_PER_ROUND} walls each round)", font, WOOD, 280)
     draw_text("Stay inside the circle - the purple storm hurts!", font, WHITE, 315)
-    draw_text(f"Be the last one standing out of {NUM_BOTS + 1} players", font, YELLOW, 365)
-    draw_text("Press SPACE to start    Q to quit", small_font, GRAY, 450)
+    draw_text(f"Walk over pickups: health packs heal {HEALTH_PACK_HEAL}, crates give +{WALL_CRATE_WALLS} walls",
+              font, GREEN, 350)
+    draw_text(f"Be the last one standing out of {NUM_BOTS + 1} players", font, YELLOW, 400)
+    draw_text("Press SPACE to start    Q to quit", small_font, GRAY, 470)
     pygame.display.update()
     return wait_for_key()
 
@@ -494,9 +712,18 @@ def play_game():
     bullets = []
     zone = new_zone()
     walls.clear()  # no walls left over from the last round
+    pickups.clear()
+    for _ in range(PICKUPS_AT_START):
+        spawn_pickup(zone)
+    pickup_timer = PICKUP_SPAWN_SECONDS * FPS
+    particles.clear()
+    kill_feed.clear()
+    effects["shake"] = 0
+    frame = 0  # counts up every frame of the round
 
     while True:
         clock.tick(FPS)
+        frame += 1
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return None
@@ -504,15 +731,25 @@ def play_game():
                 place_wall(player, fighters)
 
         update_zone(zone)
+        pickup_timer -= 1
+        if pickup_timer <= 0:
+            pickup_timer = PICKUP_SPAWN_SECONDS * FPS
+            if len(pickups) < MAX_PICKUPS:
+                spawn_pickup(zone)
         for f in fighters:
             f["cooldown"] -= 1
+            f["flash"] -= 1
             if f["player"]:
                 update_player(f, fighters, bullets)
             else:
                 update_bot(f, fighters, zone, bullets)
-            if not in_safe_zone(f, zone):
+            collect_pickups(f)
+            if not in_safe_zone(f, zone) and f["health"] > 0:
                 f["health"] -= STORM_DAMAGE / FPS
+                if f["health"] <= 0:
+                    eliminated(f, f"The storm got {victim_name(f)}", f["player"])
         update_bullets(bullets, fighters)
+        update_particles()
 
         # Remove anyone who is out of health
         fighters = [f for f in fighters if f["health"] > 0]
@@ -521,15 +758,29 @@ def play_game():
         window.blit(grass, (0, 0))
         for w in walls:
             draw_wall(w)
+        for item in pickups:
+            draw_pickup(item)
         draw_storm(zone)
         for b in bullets:
             pygame.draw.circle(window, BULLET_COLOR, (int(b["x"]), int(b["y"])), 3)
         for f in fighters:
             draw_fighter(f)
+        for s in particles:
+            pygame.draw.circle(window, s["color"], (int(s["x"]), int(s["y"])), 2)
         # Red ring around the enemy you are aiming at
         target = player["target"]
         if player["health"] > 0 and target is not None and target["health"] > 0:
             pygame.draw.circle(window, RED, (int(target["x"]), int(target["y"])), FIGHTER_RADIUS + 6, 3)
+        if frame < YOU_MARKER_SECONDS * FPS and player["health"] > 0:
+            draw_you_marker(player, frame)
+        # Screen shake: draw the whole field again a few pixels to the side
+        if effects["shake"] > 0:
+            effects["shake"] -= 1
+            picture = window.copy()
+            window.fill(BLACK)
+            window.blit(picture, (random.randint(-SHAKE_STRENGTH, SHAKE_STRENGTH),
+                                  random.randint(-SHAKE_STRENGTH, SHAKE_STRENGTH)))
+        draw_kill_feed()
         draw_top_bar(len(fighters), player["health"], player["walls"], zone)
         pygame.display.flip()
 

@@ -12,6 +12,7 @@ Stay inside the safe circle and be the last one standing!
 | Shoot | Press or hold Space |
 | Aim | Automatic: your gun aims at the nearest enemy (red ring) |
 | Build a wall | E (10 walls each round; walls block bullets and break after 5 hits) |
+| Pick up | Walk over it: a health pack (white box, red cross) heals 30, a wall crate (wooden box) gives +3 walls |
 
 ## How to run
 
